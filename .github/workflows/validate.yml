@@ -9,17 +9,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout the repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Run hassfest validation
-        uses: home-assistant/actions/hassfest@master
+        run: |
+          echo "::add-matcher::$GITHUB_WORKSPACE/.github/hassfest/problem-matcher.json"
+          docker run --rm --volume "$GITHUB_WORKSPACE:/github/workspace" ghcr.io/home-assistant/hassfest@sha256:fde7847abc1fcbd73ca89b69b11b2d0335111fd001d6e5c03770d4a098ebd761
 
   hacs:
     name: HACS validation
     runs-on: ubuntu-latest
     steps:
       - name: Run HACS validation
-        uses: hacs/action@main
-        with:
-          category: integration
-          ignore: brands
+        uses: docker://ghcr.io/hacs/action@sha256:cd00fe11ceb74bd469c8511c32d37020c6bb42542d42d37a75be0878c28912a1
+        env:
+          INPUT_CATEGORY: integration
+          INPUT_IGNORE: 'brands'
+          INPUT_REPOSITORY: ''
+          INPUT_COMMENT: 'true'
+          INPUT_GITHUB_TOKEN: ${{ github.token }}
