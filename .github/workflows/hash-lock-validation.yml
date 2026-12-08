@@ -1,0 +1,98 @@
+name: Generate and verify dependency hash locks (isolated)
+on:
+  push:
+    branches: [supply-chain/hash-lock-validation]
+permissions:
+  contents: read
+jobs:
+  locks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: ha
+            package: homeassistant
+            version: "2026.3.0"
+            python: "3.14.10"
+          - kind: ha
+            package: homeassistant
+            version: "2026.3.4"
+            python: "3.14.10"
+          - kind: release
+            package: python-semantic-release
+            version: "10.5.3"
+            python: "3.13"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
+        with:
+          version: "0.13.6"
+          enable-cache: false
+      - run: uv python install ${{ matrix.python }}
+      - run: bash .github/scripts/setup-safe-chain.sh uv
+      - name: Generate reviewed lock candidate
+        env:
+          KIND: ${{ matrix.kind }}
+          PACKAGE: ${{ matrix.package }}
+          VERSION: ${{ matrix.version }}
+          PYTHON_VERSION: ${{ matrix.python }}
+        run: |
+          set -euo pipefail
+          test "$(command -v uv)" = "$HOME/.safe-chain/shims/uv"
+          export UV_CACHE_DIR="$(mktemp -d "$RUNNER_TEMP/resolve.XXXXXX")"
+          mkdir -p requirements-locks
+          python3 - <<'PY'
+          import hashlib, json, os, re, tomllib
+          from pathlib import Path
+          cfg = tomllib.loads(Path("pyproject.toml").read_text())
+          floors = cfg["tool"]["uv"]["override-dependencies"]
+          Path("lock-floors.in").write_text("\n".join(floors) + "\n")
+          Path("lock-root.in").write_text(os.environ["PACKAGE"] + "==" + os.environ["VERSION"] + "\n")
+          pairs = [(re.sub(r"[-_.]+", "-", p).lower(), v) for p,v in (s.split(">=") for s in floors)]
+          inputs = [os.environ[k] for k in ("KIND","PACKAGE","VERSION","PYTHON_VERSION")] + [sorted(pairs)]
+          Path("lock-header").write_text("# lock-input-sha256: " + hashlib.sha256(json.dumps(inputs).encode()).hexdigest() + "\n")
+          PY
+          uv pip compile --no-config lock-root.in --overrides lock-floors.in \
+            --python-version "$PYTHON_VERSION" --universal --generate-hashes \
+            --no-build --no-header --no-annotate --no-strip-markers -o lock-body.txt
+          lock="requirements-locks/$KIND-$VERSION.txt"
+          if [[ "$KIND" == release ]]; then lock=requirements-locks/release.txt; fi
+          cat lock-header lock-body.txt > "$lock"
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          floors = {x.split(">=")[0].lower() for x in Path("lock-floors.in").read_text().splitlines()}
+          body = Path("lock-body.txt").read_text().replace("\\\n", " ")
+          exact = []
+          for line in body.splitlines():
+              line = line.strip()
+              if not line or line.startswith("#"):
+                  continue
+              if not re.match(r"[a-zA-Z0-9_.-]+==", line) or not re.search(r"--hash=sha256:[0-9a-f]{64}", line):
+                  raise SystemExit("Unpinned or unhashed dependency")
+              if line.split("==")[0].lower() in floors:
+                  exact.append(line)
+          Path("lock-overrides.txt").write_text("\n".join(exact) + "\n")
+          PY
+          export UV_CACHE_DIR="$(mktemp -d "$RUNNER_TEMP/install.XXXXXX")"
+          uv venv --python "$PYTHON_VERSION" "$RUNNER_TEMP/locked-env"
+          args=()
+          if grep -q '==' lock-overrides.txt; then args+=(--overrides lock-overrides.txt); fi
+          uv pip install --no-config --python "$RUNNER_TEMP/locked-env/bin/python" --require-hashes --no-build --reinstall -r "$lock" "${args[@]}"
+          "$RUNNER_TEMP/locked-env/bin/python" -c 'import importlib.metadata as m, os; assert m.version(os.environ["PACKAGE"]) == os.environ["VERSION"]'
+          if [[ "$KIND" == release ]]; then
+            "$RUNNER_TEMP/locked-env/bin/semantic-release" --version
+            "$RUNNER_TEMP/locked-env/bin/semantic-release" version --help
+            "$RUNNER_TEMP/locked-env/bin/semantic-release" publish --help
+          fi
+      - name: Upload lock candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lock-${{ matrix.kind }}-${{ matrix.version }}
+          path: requirements-locks/*.txt
+          if-no-files-found: error
+          retention-days: 7
