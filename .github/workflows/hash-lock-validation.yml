@@ -56,9 +56,18 @@ jobs:
           inputs = [os.environ[k] for k in ("KIND","PACKAGE","VERSION","PYTHON_VERSION")] + [sorted(pairs)]
           Path("lock-header").write_text("# lock-input-sha256: " + hashlib.sha256(json.dumps(inputs).encode()).hexdigest() + "\n")
           PY
+          build_args=(--no-build)
+          if [[ "$KIND" == ha ]]; then
+            # Source-only dependencies need an explicitly hash-locked build environment.
+            printf 'setuptools\nwheel\n' > build-root.in
+            uv pip compile --no-config build-root.in --python-version "$PYTHON_VERSION" --universal --generate-hashes --no-build --no-header --no-annotate --no-strip-markers -o requirements-locks/ha-build.txt
+            uv venv --python "$PYTHON_VERSION" "$RUNNER_TEMP/resolve-env"
+            uv pip install --no-config --python "$RUNNER_TEMP/resolve-env/bin/python" --require-hashes --no-build -r requirements-locks/ha-build.txt
+            build_args=(--no-build-isolation --python "$RUNNER_TEMP/resolve-env/bin/python")
+          fi
           uv pip compile --no-config lock-root.in --overrides lock-floors.in \
             --python-version "$PYTHON_VERSION" --universal --generate-hashes \
-            --no-build --no-header --no-annotate --no-strip-markers -o lock-body.txt
+            "${build_args[@]}" --no-header --no-annotate --no-strip-markers -o lock-body.txt
           lock="requirements-locks/$KIND-$VERSION.txt"
           if [[ "$KIND" == release ]]; then lock=requirements-locks/release.txt; fi
           cat lock-header lock-body.txt > "$lock"
@@ -82,7 +91,20 @@ jobs:
           uv venv --python "$PYTHON_VERSION" "$RUNNER_TEMP/locked-env"
           args=()
           if grep -q '==' lock-overrides.txt; then args+=(--overrides lock-overrides.txt); fi
-          uv pip install --no-config --python "$RUNNER_TEMP/locked-env/bin/python" --require-hashes --no-build --reinstall -r "$lock" "${args[@]}"
+          install_build=(--no-build)
+          if [[ "$KIND" == ha ]]; then
+            uv pip install --no-config --python "$RUNNER_TEMP/locked-env/bin/python" --require-hashes --no-build -r requirements-locks/ha-build.txt
+            install_build=(--no-build-isolation)
+          fi
+          uv pip install --no-config --python "$RUNNER_TEMP/locked-env/bin/python" --require-hashes "${install_build[@]}" --reinstall -r "$lock" "${args[@]}"
+          printf 'LOCK-BEGIN %s\n' "$lock"
+          cat "$lock"
+          printf 'LOCK-END %s\n' "$lock"
+          if [[ "$KIND" == ha ]]; then
+            echo 'LOCK-BEGIN requirements-locks/ha-build.txt'
+            cat requirements-locks/ha-build.txt
+            echo 'LOCK-END requirements-locks/ha-build.txt'
+          fi
           "$RUNNER_TEMP/locked-env/bin/python" -c 'import importlib.metadata as m, os; assert m.version(os.environ["PACKAGE"]) == os.environ["VERSION"]'
           if [[ "$KIND" == release ]]; then
             "$RUNNER_TEMP/locked-env/bin/semantic-release" --version
